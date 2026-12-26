@@ -4,6 +4,7 @@ const { applyCors } = require('../lib/cors')
 const { resolveSupplierMembership } = require('../lib/user-context')
 const { chunkArray, pruneUnreferencedProducts } = require('../lib/orphan-products')
 const { looseComparisonKey } = require('../lib/comparison-key')
+const { supplierEntitlement } = require('../lib/supplier-entitlement')
 
 const PRODUCT_METADATA_COLUMNS = [
   'producer',
@@ -480,13 +481,13 @@ module.exports = async (req, res) => {
       {
         const r = await supabaseAdmin
           .from('suppliers')
-          .select('id,name,category,categories,tagline,city,region,minimum_order_php,rating,review_count,verified,active,vat_registered,payment_terms,credit_terms,plan,subscription_plan,contact_name,contact_phone,contact_email,delivery_days,lead_time_days,cold_chain,years_in_business,price_validity_days,sample_available,delivery_areas,description,certifications,logo_url,status')
+          .select('id,name,category,categories,tagline,city,region,minimum_order_php,rating,review_count,verified,active,vat_registered,payment_terms,credit_terms,plan,subscription_plan,contact_name,contact_phone,contact_email,delivery_days,lead_time_days,cold_chain,years_in_business,price_validity_days,sample_available,delivery_areas,description,certifications,logo_url,status,trial_ends_at')
           .eq('id', orgMember.supplier_id)
           .maybeSingle()
         if (r.error && /subscription_plan/i.test(r.error.message || '')) {
           const fb = await supabaseAdmin
             .from('suppliers')
-            .select('id,name,category,categories,tagline,city,region,minimum_order_php,rating,review_count,verified,active,vat_registered,payment_terms,credit_terms,plan,contact_name,contact_phone,contact_email,delivery_days,lead_time_days,cold_chain,years_in_business,price_validity_days,sample_available,delivery_areas,description,certifications,logo_url,status')
+            .select('id,name,category,categories,tagline,city,region,minimum_order_php,rating,review_count,verified,active,vat_registered,payment_terms,credit_terms,plan,contact_name,contact_phone,contact_email,delivery_days,lead_time_days,cold_chain,years_in_business,price_validity_days,sample_available,delivery_areas,description,certifications,logo_url,status,trial_ends_at')
             .eq('id', orgMember.supplier_id)
             .maybeSingle()
           ownErr = fb.error
@@ -499,7 +500,13 @@ module.exports = async (req, res) => {
 
       if (ownErr) return res.status(500).json({ error: ownErr.message })
       if (!supplier) return res.status(404).json({ error: 'Supplier record not found' })
-      return res.status(200).json(supplier)
+      const { data: subscription, error: subErr } = await supabaseAdmin
+        .from('subscriptions')
+        .select('status,current_period_end')
+        .eq('supplier_id', supplier.id)
+        .maybeSingle()
+      if (subErr) return res.status(500).json({ error: subErr.message })
+      return res.status(200).json({ ...supplier, ...supplierEntitlement(supplier, subscription) })
     }
 
     // ── 2) Suppliers (active + approved) ─────────────────────────────────

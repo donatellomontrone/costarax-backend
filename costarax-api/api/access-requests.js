@@ -41,27 +41,8 @@ module.exports = async (req, res) => {
 
     if (insertErr) {
       if (insertErr.code === '23505') {
-        // Already exists — merge any newly-provided fields into the existing
-        // request (never overwrite a prior value with null) so a "finish your
-        // profile" step can enrich the original. Then return the id so any
-        // document uploads attach to the same row.
-        const { data: existing } = await supabaseAdmin
-          .from('access_requests')
-          .select('id')
-          .eq('contact_email', contact_email)
-          .order('created_at', { ascending: false })
-          .limit(1)
-          .maybeSingle()
-        if (existing?.id) {
-          const patch = { requested_role, company_name, business_type }
-          if (tin)           patch.tin = tin
-          if (contact_phone) patch.contact_phone = contact_phone
-          if (city)          patch.city = city
-          if (region)        patch.region = region
-          const { error: updErr } = await supabaseAdmin.from('access_requests').update(patch).eq('id', existing.id)
-          if (updErr) console.warn('access_request merge update failed:', updErr.message)
-          return res.status(200).json({ id: existing.id, message: 'Request updated.' })
-        }
+        // An email address in a public POST does not prove ownership of the
+        // existing request. Never reveal its id or change its fields here.
         return res.status(409).json({ error: 'This email has already submitted a request' })
       }
       return res.status(500).json({ error: insertErr.message })

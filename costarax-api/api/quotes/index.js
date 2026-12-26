@@ -39,6 +39,14 @@ module.exports = async (req, res) => {
       } else {
         ;({ data, error } = await fetchBuyerQuotes(biz.id))
       }
+      if (!error && data?.length) {
+        const ids = [...new Set(data.map(q => q.supplier_id).filter(Boolean))]
+        const { data: namedSuppliers, error: namesError } = await supabaseAdmin
+          .from('suppliers').select('id,name,logo_url').in('id', ids)
+        if (namesError) return res.status(500).json({ error: namesError.message })
+        const byId = Object.fromEntries((namedSuppliers || []).map(s => [s.id, s]))
+        data = data.map(q => ({ ...q, suppliers: byId[q.supplier_id] || null }))
+      }
 
     } else if (auth.profile.role === 'supplier') {
       const org = await resolveSupplierMembership(supabaseAdmin, auth.user.id, auth.user.email)

@@ -80,6 +80,9 @@ module.exports = async (req, res) => {
   if (!auth) return
 
   const { id, action } = req.query
+  if (!['approve', 'reject'].includes(action)) {
+    return res.status(404).json({ error: 'Unknown action' })
+  }
 
   // Atomic claim — race-safe against double-click without needing a new
   // enum value. The access_requests.status column has a restrictive enum
@@ -129,6 +132,32 @@ module.exports = async (req, res) => {
       .catch(() => {})
   }
 
+  const rollbackEntity = async (table, entityId) => {
+    try {
+      const { error } = await supabaseAdmin.from(table).delete().eq('id', entityId)
+      if (error) throw error
+      await revertClaim()
+      return true
+    } catch (error) {
+      // Keep the request claimed if the entity remains: retrying would
+      // create a duplicate. This needs an administrator to reconcile it.
+      console.error(`Could not roll back ${table} ${entityId}:`, error)
+      return false
+    }
+  }
+
+  const linkApprovedUser = async ({ userId, role, entityId, email }) => {
+    const { error: profileError } = await supabaseAdmin.from('profiles').upsert({
+      id: userId, email, role, status: 'approved'
+    })
+    if (profileError) throw new Error(`Profile creation failed: ${profileError.message}`)
+
+    const { error: membershipError } = await supabaseAdmin.from('organization_members').insert({
+      user_id: userId, [role === 'supplier' ? 'supplier_id' : 'business_id']: entityId
+    })
+    if (membershipError) throw new Error(`Organization membership failed: ${membershipError.message}`)
+  }
+
   // ── REJECT ────────────────────────────────────────────────────────────────
   if (action === 'reject') {
     // Status already set to 'rejected' by the atomic claim above.
@@ -174,18 +203,20 @@ module.exports = async (req, res) => {
       } catch (e) {
         console.error('Branded invite failed for supplier:', request.contact_email, e.message)
         // Roll back the supplier we just created so a retry doesn't dup it
-        await supabaseAdmin.from('suppliers').delete().eq('id', supplier.id).catch(() => {})
-        await revertClaim()
-        return res.status(500).json({ error: `Invite failed: ${e.message}. Please retry or check the email address.` })
+        const rolledBack = await rollbackEntity('suppliers', supplier.id)
+        return res.status(500).json({ error: rolledBack
+          ? `Invite failed: ${e.message}. Please retry or check the email address.`
+          : 'Invite failed and automatic cleanup failed. Contact an administrator before retrying.' })
       }
 
-      if (userId) {
-        await supabaseAdmin.from('profiles').upsert({
-          id: userId, email: request.contact_email, role: 'supplier', status: 'approved'
-        })
-        await supabaseAdmin.from('organization_members').insert({
-          user_id: userId, supplier_id: supplier.id
-        })
+      try {
+        await linkApprovedUser({ userId, role: 'supplier', entityId: supplier.id, email: request.contact_email })
+      } catch (e) {
+        console.error('Supplier account linkage failed:', e)
+        const rolledBack = await rollbackEntity('suppliers', supplier.id)
+        return res.status(500).json({ error: rolledBack
+          ? `${e.message}. Please retry.`
+          : 'Account linkage failed and automatic cleanup failed. Contact an administrator before retrying.' })
       }
 
       // Note: access_requests.status was already set to 'approved' (with
@@ -236,18 +267,20 @@ module.exports = async (req, res) => {
         inviteLink = r.link
       } catch (e) {
         console.error('Branded invite failed for buyer:', request.contact_email, e.message)
-        await supabaseAdmin.from('businesses').delete().eq('id', biz.id).catch(() => {})
-        await revertClaim()
-        return res.status(500).json({ error: `Invite failed: ${e.message}. Please retry or check the email address.` })
+        const rolledBack = await rollbackEntity('businesses', biz.id)
+        return res.status(500).json({ error: rolledBack
+          ? `Invite failed: ${e.message}. Please retry or check the email address.`
+          : 'Invite failed and automatic cleanup failed. Contact an administrator before retrying.' })
       }
 
-      if (userId) {
-        await supabaseAdmin.from('profiles').upsert({
-          id: userId, email: request.contact_email, role: 'buyer', status: 'approved'
-        })
-        await supabaseAdmin.from('organization_members').insert({
-          user_id: userId, business_id: biz.id
-        })
+      try {
+        await linkApprovedUser({ userId, role: 'buyer', entityId: biz.id, email: request.contact_email })
+      } catch (e) {
+        console.error('Buyer account linkage failed:', e)
+        const rolledBack = await rollbackEntity('businesses', biz.id)
+        return res.status(500).json({ error: rolledBack
+          ? `${e.message}. Please retry.`
+          : 'Account linkage failed and automatic cleanup failed. Contact an administrator before retrying.' })
       }
 
       // Already set to 'approved' by the atomic claim above.
