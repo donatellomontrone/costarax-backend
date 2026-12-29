@@ -16,17 +16,19 @@ module.exports = async (req, res) => {
     if (error) return res.status(500).json({ error: error.message })
 
     // Lookup all subscriptions so we can map a payment event back to its supplier
-    const { data: subs } = await supabaseAdmin
+    const { data: subs, error: subsError } = await supabaseAdmin
       .from('subscriptions')
       .select('id, supplier_id, provider_checkout_session_id, provider_subscription_id, status, current_period_end, last_payment_at, last_payment_status, plan')
+    if (subsError) return res.status(500).json({ error: subsError.message })
     const subList = subs || []
 
     // Resolve supplier names for the suppliers in subscriptions
     const supplierIds = [...new Set(subList.map(s => s.supplier_id).filter(Boolean))]
     let supplierMap = {}
     if (supplierIds.length > 0) {
-      const { data: supRows } = await supabaseAdmin
+      const { data: supRows, error: suppliersError } = await supabaseAdmin
         .from('suppliers').select('id, name').in('id', supplierIds)
+      if (suppliersError) return res.status(500).json({ error: suppliersError.message })
       ;(supRows || []).forEach(s => { supplierMap[s.id] = s.name })
     }
 

@@ -15,6 +15,7 @@ module.exports = async (req, res) => {
 
   // ── CANCEL / DECLINE ──────────────────────────────────────────────────────
   if (action === 'cancel') {
+    if (!['buyer', 'business', 'supplier', 'admin', 'super_admin'].includes(auth.profile.role)) return res.status(403).json({ error: 'Not authorized' })
     const { data: quote } = await supabaseAdmin
       .from('quote_requests').select('buyer_business_id, supplier_id, status').eq('id', id).maybeSingle()
     if (!quote) return res.status(404).json({ error: 'Quote not found' })
@@ -33,8 +34,11 @@ module.exports = async (req, res) => {
       if (!org || org.supplier_id !== quote.supplier_id) return res.status(403).json({ error: 'Not authorized' })
     }
 
-    const { error } = await supabaseAdmin.from('quote_requests').update({ status: 'cancelled' }).eq('id', id)
+    if (quote.status !== 'sent') return res.status(409).json({ error: 'Only a sent quote can be cancelled' })
+    const { data: cancelled, error } = await supabaseAdmin.from('quote_requests')
+      .update({ status: 'cancelled' }).eq('id', id).eq('status', 'sent').select('id').maybeSingle()
     if (error) return res.status(500).json({ error: error.message })
+    if (!cancelled) return res.status(409).json({ error: 'Quote status changed; reload and try again' })
     return res.status(200).json({ message: 'Quote cancelled' })
   }
 
@@ -57,10 +61,12 @@ module.exports = async (req, res) => {
       if (!org || org.supplier_id !== quote.supplier_id) return res.status(403).json({ error: 'Not authorized' })
     }
 
-    const { error } = await supabaseAdmin.from('quote_requests').update({
+    if (!['sent', 'replied'].includes(quote.status)) return res.status(409).json({ error: 'Only an open quote can be replied to' })
+    const { data: updated, error } = await supabaseAdmin.from('quote_requests').update({
       reply: reply.trim(), status: 'replied', replied_at: new Date().toISOString()
-    }).eq('id', id)
+    }).eq('id', id).in('status', ['sent', 'replied']).select('id').maybeSingle()
     if (error) return res.status(500).json({ error: error.message })
+    if (!updated) return res.status(409).json({ error: 'Quote status changed; reload and try again' })
 
     const buyerEmail = quote.businesses?.contact_email
     if (buyerEmail) {
@@ -124,9 +130,11 @@ module.exports = async (req, res) => {
     }
     const droppedCols = []
     let updateErr = null
+    let confirmed = null
     for (let attempt = 0; attempt < 4; attempt++) {
-      const r = await supabaseAdmin.from('quote_requests').update(payload).eq('id', id)
-      if (!r.error) { updateErr = null; break }
+      const r = await supabaseAdmin.from('quote_requests').update(payload)
+        .eq('id', id).eq('status', 'replied').select('id').maybeSingle()
+      if (!r.error) { updateErr = null; confirmed = r.data; break }
       updateErr = r.error
       const msg = String(r.error.message || '')
       const m = msg.match(/column "?([a-z_]+)"? .* does not exist/i)
@@ -135,6 +143,7 @@ module.exports = async (req, res) => {
       break
     }
     if (updateErr) return res.status(500).json({ error: updateErr.message, droppedColumns: droppedCols })
+    if (!confirmed) return res.status(409).json({ error: 'Quote status changed; reload and try again' })
 
     try {
       const { data: supplierMember } = await supabaseAdmin.from('organization_members').select('user_id').eq('supplier_id', quote.supplier_id).limit(1).maybeSingle()
@@ -165,10 +174,11 @@ module.exports = async (req, res) => {
       if (!org || org.supplier_id !== quote.supplier_id) return res.status(403).json({ error: 'Not authorized' })
     }
 
-    const { error } = await supabaseAdmin.from('quote_requests').update({
+    const { data: fulfilled, error } = await supabaseAdmin.from('quote_requests').update({
       status: 'fulfilled', fulfilled_at: new Date().toISOString()
-    }).eq('id', id)
+    }).eq('id', id).eq('status', 'confirmed').select('id').maybeSingle()
     if (error) return res.status(500).json({ error: error.message })
+    if (!fulfilled) return res.status(409).json({ error: 'Quote status changed; reload and try again' })
 
     try {
       const buyerEmail = quote.businesses?.contact_email
@@ -235,10 +245,11 @@ module.exports = async (req, res) => {
       if (!org || org.supplier_id !== quote.supplier_id) return res.status(403).json({ error: 'Not authorized' })
     }
 
-    const { error } = await supabaseAdmin.from('quote_requests').update({
+    const { data: prepared, error } = await supabaseAdmin.from('quote_requests').update({
       status: 'preparing', preparing_at: new Date().toISOString()
-    }).eq('id', id)
+    }).eq('id', id).eq('status', 'confirmed').select('id').maybeSingle()
     if (error) return res.status(500).json({ error: error.message })
+    if (!prepared) return res.status(409).json({ error: 'Quote status changed; reload and try again' })
 
     try {
       const buyerEmail = quote.businesses?.contact_email
@@ -264,10 +275,11 @@ module.exports = async (req, res) => {
       if (!org || org.supplier_id !== quote.supplier_id) return res.status(403).json({ error: 'Not authorized' })
     }
 
-    const { error } = await supabaseAdmin.from('quote_requests').update({
+    const { data: dispatched, error } = await supabaseAdmin.from('quote_requests').update({
       status: 'dispatched', dispatched_at: new Date().toISOString()
-    }).eq('id', id)
+    }).eq('id', id).eq('status', 'preparing').select('id').maybeSingle()
     if (error) return res.status(500).json({ error: error.message })
+    if (!dispatched) return res.status(409).json({ error: 'Quote status changed; reload and try again' })
 
     try {
       const buyerEmail = quote.businesses?.contact_email
@@ -300,10 +312,11 @@ module.exports = async (req, res) => {
     }
 
     // Confirming delivery marks as fulfilled, which unlocks the existing review flow
-    const { error } = await supabaseAdmin.from('quote_requests').update({
+    const { data: delivered, error } = await supabaseAdmin.from('quote_requests').update({
       status: 'fulfilled', fulfilled_at: new Date().toISOString()
-    }).eq('id', id)
+    }).eq('id', id).eq('status', 'dispatched').select('id').maybeSingle()
     if (error) return res.status(500).json({ error: error.message })
+    if (!delivered) return res.status(409).json({ error: 'Quote status changed; reload and try again' })
 
     try {
       const { data: member } = await supabaseAdmin.from('organization_members').select('user_id').eq('supplier_id', quote.supplier_id).limit(1).maybeSingle()

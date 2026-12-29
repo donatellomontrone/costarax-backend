@@ -4,6 +4,7 @@ const { applyCors } = require('../lib/cors')
 const { resolveSupplierMembership } = require('../lib/user-context')
 const { chunkArray, pruneUnreferencedProducts } = require('../lib/orphan-products')
 const { looseComparisonKey } = require('../lib/comparison-key')
+const { supplierEntitlement } = require('../lib/supplier-entitlement')
 
 const PRODUCT_METADATA_COLUMNS = [
   'producer',
@@ -15,6 +16,7 @@ const PRODUCT_METADATA_COLUMNS = [
   'pack_weight',
 ]
 const SUPABASE_PAGE_SIZE = 1000
+const supplierLabel = value => String(value || '').replace(/\s+/g, ' ').trim().slice(0, 160) || null
 
 async function fetchSupplierPriceRows(supplierId) {
   const rows = []
@@ -22,11 +24,17 @@ async function fetchSupplierPriceRows(supplierId) {
 
   while (true) {
     const to = from + SUPABASE_PAGE_SIZE - 1
-    const { data, error } = await supabaseAdmin
+    let { data, error } = await supabaseAdmin
       .from('supplier_prices')
-      .select('id, product_id, price_php, stock_qty, unit, updated_at, active')
+      .select('id, product_id, price_php, stock_qty, unit, updated_at, active, supplier_group, supplier_subgroup')
       .eq('supplier_id', supplierId)
       .range(from, to)
+    if (error && /supplier_group|supplier_subgroup/i.test(error.message || '')) {
+      ;({ data, error } = await supabaseAdmin.from('supplier_prices')
+        .select('id, product_id, price_php, stock_qty, unit, updated_at, active')
+        .eq('supplier_id', supplierId).range(from, to))
+      if (data) data = data.map(row => ({ ...row, supplier_group: null, supplier_subgroup: null }))
+    }
     if (error) throw new Error(error.message)
     if (data?.length) rows.push(...data)
     if (!data || data.length < SUPABASE_PAGE_SIZE) break
@@ -211,6 +219,8 @@ module.exports = async (req, res) => {
         const category = String(body.category || 'dry').trim()
         const price = Number(body.price)
         const stockQty = body.stock_qty === '' || body.stock_qty === undefined ? null : Number(body.stock_qty)
+        const supplier_group = supplierLabel(body.supplier_group)
+        const supplier_subgroup = supplierLabel(body.supplier_subgroup)
         const metadata = {
           producer: String(body.producer || '').trim() || null,
           brand: String(body.brand || '').trim() || null,
@@ -267,6 +277,8 @@ module.exports = async (req, res) => {
             price_php: price,
             unit,
             stock_qty: stockQty,
+            supplier_group,
+            supplier_subgroup,
             active: true,
             updated_at: new Date().toISOString(),
           })
@@ -304,13 +316,15 @@ module.exports = async (req, res) => {
 
         const { data: existingPrice, error: priceFetchErr } = await supabaseAdmin
           .from('supplier_prices')
-          .select('supplier_id, product_id, stock_qty, active')
+          .select('supplier_id, product_id, stock_qty, active, supplier_group, supplier_subgroup')
           .eq('supplier_id', supplierId)
           .eq('product_id', productId)
           .limit(1)
           .maybeSingle()
         if (priceFetchErr) return res.status(500).json({ error: priceFetchErr.message })
         if (!existingPrice) return res.status(404).json({ error: 'Product not found in your price list' })
+        const supplier_group = body.supplier_group === undefined ? existingPrice.supplier_group : supplierLabel(body.supplier_group)
+        const supplier_subgroup = body.supplier_subgroup === undefined ? existingPrice.supplier_subgroup : supplierLabel(body.supplier_subgroup)
 
         const includeMetadata = await productMetadataSchemaSupported()
         const { data: sourceProduct, error: prodErr } = await supabaseAdmin
@@ -358,6 +372,8 @@ module.exports = async (req, res) => {
               price_php: newPrice,
               unit: newUnit,
               stock_qty: stockQty === null ? null : stockQty,
+              supplier_group,
+              supplier_subgroup,
               active: newActive,
               updated_at: new Date().toISOString(),
             })
@@ -381,6 +397,8 @@ module.exports = async (req, res) => {
               price_php: newPrice,
               unit: newUnit,
               stock_qty: stockQty === null ? null : stockQty,
+              supplier_group,
+              supplier_subgroup,
               active: newActive,
               updated_at: new Date().toISOString()
             })
@@ -480,13 +498,13 @@ module.exports = async (req, res) => {
       {
         const r = await supabaseAdmin
           .from('suppliers')
-          .select('id,name,category,categories,tagline,city,region,minimum_order_php,rating,review_count,verified,active,vat_registered,payment_terms,credit_terms,plan,subscription_plan,contact_name,contact_phone,contact_email,delivery_days,lead_time_days,cold_chain,years_in_business,price_validity_days,sample_available,delivery_areas,description,certifications,logo_url,status')
+          .select('id,name,category,categories,tagline,city,region,minimum_order_php,rating,review_count,verified,active,vat_registered,payment_terms,credit_terms,plan,subscription_plan,contact_name,contact_phone,contact_email,delivery_days,lead_time_days,cold_chain,years_in_business,price_validity_days,sample_available,delivery_areas,description,certifications,logo_url,status,trial_ends_at')
           .eq('id', orgMember.supplier_id)
           .maybeSingle()
         if (r.error && /subscription_plan/i.test(r.error.message || '')) {
           const fb = await supabaseAdmin
             .from('suppliers')
-            .select('id,name,category,categories,tagline,city,region,minimum_order_php,rating,review_count,verified,active,vat_registered,payment_terms,credit_terms,plan,contact_name,contact_phone,contact_email,delivery_days,lead_time_days,cold_chain,years_in_business,price_validity_days,sample_available,delivery_areas,description,certifications,logo_url,status')
+            .select('id,name,category,categories,tagline,city,region,minimum_order_php,rating,review_count,verified,active,vat_registered,payment_terms,credit_terms,plan,contact_name,contact_phone,contact_email,delivery_days,lead_time_days,cold_chain,years_in_business,price_validity_days,sample_available,delivery_areas,description,certifications,logo_url,status,trial_ends_at')
             .eq('id', orgMember.supplier_id)
             .maybeSingle()
           ownErr = fb.error
@@ -499,7 +517,13 @@ module.exports = async (req, res) => {
 
       if (ownErr) return res.status(500).json({ error: ownErr.message })
       if (!supplier) return res.status(404).json({ error: 'Supplier record not found' })
-      return res.status(200).json(supplier)
+      const { data: subscription, error: subErr } = await supabaseAdmin
+        .from('subscriptions')
+        .select('status,current_period_end')
+        .eq('supplier_id', supplier.id)
+        .maybeSingle()
+      if (subErr) return res.status(500).json({ error: subErr.message })
+      return res.status(200).json({ ...supplier, ...supplierEntitlement(supplier, subscription) })
     }
 
     // ── 2) Suppliers (active + approved) ─────────────────────────────────
@@ -557,7 +581,7 @@ async function respond(res, suppliers) {
   const ids = suppliers.map(s => s.id)
 
   // ── 2) Aggregations in parallel ────────────────────────────────────────
-  const [reviewsRes, quotesRes, pricesRes] = await Promise.all([
+  let [reviewsRes, quotesRes, pricesRes] = await Promise.all([
     supabaseAdmin.from('reviews')
       .select('supplier_id, rating, order_rating, delivery_rating')
       .in('supplier_id', ids),
@@ -565,9 +589,15 @@ async function respond(res, suppliers) {
       .select('supplier_id, status, created_at, replied_at')
       .in('supplier_id', ids),
     supabaseAdmin.from('supplier_prices')
-      .select('supplier_id,product_id,price_php,products(id,canonical_name,default_unit,category_id)')
+      .select('supplier_id,product_id,price_php,supplier_group,supplier_subgroup,products(id,canonical_name,default_unit,category_id)')
       .in('supplier_id', ids).eq('active', true)
   ])
+  if (pricesRes.error && /supplier_group|supplier_subgroup/i.test(pricesRes.error.message || '')) {
+    pricesRes = await supabaseAdmin.from('supplier_prices')
+      .select('supplier_id,product_id,price_php,products(id,canonical_name,default_unit,category_id)')
+      .in('supplier_id', ids).eq('active', true)
+  }
+  if (pricesRes.error) return res.status(500).json({ error: pricesRes.error.message })
 
   // ── 3) Per-supplier stats ────────────────────────────────────────────
   const stats = {}
@@ -607,7 +637,9 @@ async function respond(res, suppliers) {
       product_name: p.products?.canonical_name,
       product_unit: p.products?.default_unit,
       product_category: p.products?.category_id,
-      price_php: p.price_php
+      price_php: p.price_php,
+      supplier_group: p.supplier_group,
+      supplier_subgroup: p.supplier_subgroup
     })
   })
 

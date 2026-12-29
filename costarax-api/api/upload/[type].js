@@ -20,6 +20,8 @@ const { projectCatalogSizeAfterUpload } = require('../../lib/upload-mode')
 const { pruneUnreferencedProducts } = require('../../lib/orphan-products')
 const { fillMissingComparisonKeys } = require('../../lib/comparison-key')
 const { enforce, clientIp } = require('../../lib/rate-limit')
+const { verifyUploadToken } = require('../../lib/access-request-upload-token')
+const crypto = require('crypto')
 
 exports.config = { api: { bodyParser: false } }
 
@@ -319,6 +321,8 @@ function parseCostaraxTemplate(text, supplierName) {
     price_php:    ['price_php', 'price', 'cost', 'unit_price', 'price/unit', 'price_per_unit', 'selling_price', 'srp', 'amount', 'price_(php)', 'presyo', 'presyo_kada', 'halaga'],
     brand:        ['brand', 'producer', 'manufacturer', 'make', 'supplier_brand', 'marca', 'marka', 'tatak'],
     category:     ['category', 'cat', 'type', 'classification', 'food_category', 'kategorya', 'kategoriya', 'uri'],
+    supplier_group: ['supplier_group', 'supplier_category', 'price_list_group'],
+    supplier_subgroup: ['supplier_subgroup', 'supplier_sub_category', 'price_list_subgroup'],
     pack_size:    ['pack_size', 'pack', 'packing', 'packaging', 'size', 'pack_weight', 'net_weight', 'weight', 'sukat_ng_pakete', 'pakete', 'laman', 'nilalaman'],
     grade:        ['grade', 'quality', 'class', 'grado', 'kalidad', 'grade_class'],
     origin:       ['origin', 'source', 'country', 'country_of_origin', 'provenance', 'pinagmulan', 'bansang_pinagmulan'],
@@ -336,6 +340,8 @@ function parseCostaraxTemplate(text, supplierName) {
   const notesIdx    = headers.findIndex(h => isHeader(h, HDR.notes))
   const brandIdx    = headers.findIndex(h => isHeader(h, HDR.brand))
   const categoryIdx = headers.findIndex(h => isHeader(h, HDR.category))
+  const supplierGroupIdx = headers.findIndex(h => isHeader(h, HDR.supplier_group))
+  const supplierSubgroupIdx = headers.findIndex(h => isHeader(h, HDR.supplier_subgroup))
   const packSizeIdx = headers.findIndex(h => isHeader(h, HDR.pack_size))
   const gradeIdx    = headers.findIndex(h => isHeader(h, HDR.grade))
   const originIdx   = headers.findIndex(h => isHeader(h, HDR.origin))
@@ -367,6 +373,8 @@ function parseCostaraxTemplate(text, supplierName) {
     const notes = notesIdx >= 0 ? (cells[notesIdx] || '').replace(/\s+/g, ' ').trim() : ''
     const brandRaw    = brandIdx    >= 0 ? (cells[brandIdx]    || '').replace(/\s+/g, ' ').trim() : ''
     const categoryRaw = categoryIdx >= 0 ? (cells[categoryIdx] || '').trim() : ''
+    const supplierGroup = supplierGroupIdx >= 0 ? normalizeSupplierLabel(cells[supplierGroupIdx]) : null
+    const supplierSubgroup = supplierSubgroupIdx >= 0 ? normalizeSupplierLabel(cells[supplierSubgroupIdx]) : null
     const packSize    = packSizeIdx >= 0 ? (cells[packSizeIdx] || '').replace(/\s+/g, ' ').trim() : ''
     const gradeRaw    = gradeIdx    >= 0 ? (cells[gradeIdx]    || '').replace(/\s+/g, ' ').trim() : ''
     const originRaw   = originIdx   >= 0 ? (cells[originIdx]   || '').replace(/\s+/g, ' ').trim() : ''
@@ -426,6 +434,8 @@ function parseCostaraxTemplate(text, supplierName) {
       unit,
       stock,
       category,
+      supplier_group: supplierGroup,
+      supplier_subgroup: supplierSubgroup,
       brand: brand || null,
       producer: brand || notes || null,
       pack_weight: packSize || null,
@@ -434,6 +444,17 @@ function parseCostaraxTemplate(text, supplierName) {
 
   console.log('[price-list upload] template-parse: extracted', items.length, 'items from', rows.length - 1, 'data rows')
   return items.length > 0 ? items : null
+}
+
+function normalizeSupplierLabel(value) {
+  return String(value || '').replace(/\s+/g, ' ').trim().slice(0, 160) || null
+}
+
+function supplierPriceWriteError(error) {
+  const message = String(error?.message || error || '')
+  return /supplier_group|supplier_subgroup/i.test(message)
+    ? 'Supplier group columns are not installed. Run migrations/supplier_price_groups.sql before saving this price list.'
+    : message
 }
 
 // ── 1) price-list (text → AI extract → DB upsert) ─────────────────────────
@@ -537,7 +558,7 @@ async function handlePriceList(req, res) {
   const org = await resolveSupplierMembership(supabaseAdmin, auth.user.id, auth.user.email)
   supplierId = org?.supplier_id || null
   // Admins may upload on behalf of a supplier by passing supplier_id in the body.
-  if (!supplierId && auth.profile.role === 'admin' && body?.supplier_id) {
+  if (auth.profile.role === 'admin' && body?.supplier_id) {
     supplierId = String(body.supplier_id)
   }
   // A price-list upload MUST resolve to a supplier. Without this, an admin
@@ -552,15 +573,20 @@ async function handlePriceList(req, res) {
   }
   let supplierPlan = 'basic'
   if (supplierId) {
-    const { data: sup } = await supabaseAdmin.from('suppliers').select('name, subscription_plan').eq('id', supplierId).single()
-    if (sup?.name) supplierName = sup.name
+    const { data: sup, error: supplierErr } = await supabaseAdmin.from('suppliers').select('name, subscription_plan').eq('id', supplierId).single()
+    if (supplierErr) return res.status(500).json({ error: 'Could not verify target supplier' })
+    if (!sup) return res.status(404).json({ error: 'Target supplier not found' })
+    supplierName = sup.name
     supplierPlan = String(sup?.subscription_plan || 'basic').toLowerCase()
   }
 
-  const { data: uploadRecord } = await supabaseAdmin
-    .from('price_list_uploads').insert({ supplier_id: supplierId, file_name: file_name || 'price-list', status: 'uploaded' })
-    .select('id').single()
-  const uploadId = uploadRecord?.id || null
+  let uploadId = null
+  if (!dry_run) {
+    const { data: uploadRecord } = await supabaseAdmin
+      .from('price_list_uploads').insert({ supplier_id: supplierId, file_name: file_name || 'price-list', status: 'uploaded' })
+      .select('id').single()
+    uploadId = uploadRecord?.id || null
+  }
 
   if (!process.env.ANTHROPIC_API_KEY) return res.status(500).json({ error: 'ANTHROPIC_API_KEY not configured on server' })
 
@@ -584,6 +610,8 @@ async function handlePriceList(req, res) {
       unit: String(it.unit || 'kg').trim(),
       stock: it.stock == null || it.stock === '' ? null : Number(it.stock),
       category: it.category || null,
+      supplier_group: normalizeSupplierLabel(it.supplier_group),
+      supplier_subgroup: normalizeSupplierLabel(it.supplier_subgroup),
       brand: it.brand || null,
       producer: it.producer || it.brand || null,
       pack_weight: it.pack_weight || it.pack_size || null,
@@ -1150,7 +1178,7 @@ IMPORTANT: Every input line MUST become one item in the output JSON array. Do no
             const stock_qty = parseStock2(item.stock)
             if (product) {
               matchedProductIdCounts.set(product.id, (matchedProductIdCounts.get(product.id) || 0) + 1)
-              priceRows2.push({ supplier_id: supplierId, product_id: product.id, price_php: parseFloat(item.price), stock_qty, unit, active: true, updated_at: new Date().toISOString() })
+              priceRows2.push({ supplier_id: supplierId, product_id: product.id, price_php: parseFloat(item.price), stock_qty, unit, supplier_group: normalizeSupplierLabel(item.supplier_group), supplier_subgroup: normalizeSupplierLabel(item.supplier_subgroup), active: true, updated_at: new Date().toISOString() })
             } else {
               const meta = inferStructuredProductMeta(canonicalName, unit, item)
               toCreate2.push({
@@ -1162,7 +1190,9 @@ IMPORTANT: Every input line MUST become one item in the output JSON array. Do no
                 ...meta,
                 _price: parseFloat(item.price),
                 _unit: unit,
-                _stock: stock_qty
+                _stock: stock_qty,
+                _supplier_group: normalizeSupplierLabel(item.supplier_group),
+                _supplier_subgroup: normalizeSupplierLabel(item.supplier_subgroup)
               })
             }
           }
@@ -1212,7 +1242,7 @@ IMPORTANT: Every input line MUST become one item in the output JSON array. Do no
             const uniqueToCreate2 = Array.from(uniq2Map.values())
             dx.to_create_after_dedup = uniqueToCreate2.length
             dx.to_create_dropped_by_dedup = toCreate2.length - uniqueToCreate2.length
-            const insertPayload = uniqueToCreate2.map(({_price,_unit,_stock, ...p}) => {
+            const insertPayload = uniqueToCreate2.map(({_price,_unit,_stock,_supplier_group,_supplier_subgroup, ...p}) => {
               if (!_mkOn) delete p.match_key
               if (schemaSupportsMeta) return p
               const { producer, brand, cut_type, grade_spec, origin_series, form_factor, pack_weight, ...legacy } = p
@@ -1233,7 +1263,7 @@ IMPORTANT: Every input line MUST become one item in the output JSON array. Do no
               toCreate2.forEach(item => {
                 const k = productKey(item.canonical_name, item.default_unit, _mkOn)
                 const pid = idLookup2.get(k)
-                if (pid) priceRows2.push({ supplier_id: supplierId, product_id: pid, price_php: item._price, stock_qty: item._stock, unit: item._unit, active: true, updated_at: new Date().toISOString() })
+                if (pid) priceRows2.push({ supplier_id: supplierId, product_id: pid, price_php: item._price, stock_qty: item._stock, unit: item._unit, supplier_group: item._supplier_group, supplier_subgroup: item._supplier_subgroup, active: true, updated_at: new Date().toISOString() })
               })
               dx.price_rows_added_from_new_products = priceRows2.length - priceRowsBefore
             }
@@ -1270,7 +1300,7 @@ IMPORTANT: Every input line MUST become one item in the output JSON array. Do no
                 .from('supplier_prices')
                 .insert(dedupedPriceRows2)
               if (insertErr2) {
-                persistErr = 'Could not save supplier prices: ' + insertErr2.message
+                persistErr = 'Could not save supplier prices: ' + supplierPriceWriteError(insertErr2)
                 // Restore the deleted rows so the supplier doesn't lose prices.
                 if (_backup2 && _backup2.length) await supabaseAdmin.from('supplier_prices').insert(_backup2)
               } else {
@@ -1587,7 +1617,7 @@ IMPORTANT: Every input line MUST become one item in the output JSON array. Do no
       ? matchProductStrict(canonicalName, unit)
       : matchProduct(canonicalName)
     const stock_qty = parseStock(item.stock)
-    if (product) priceRows.push({ supplier_id: supplierId, product_id: product.id, price_php: parseFloat(item.price), stock_qty, unit, active: true, updated_at: new Date().toISOString() })
+    if (product) priceRows.push({ supplier_id: supplierId, product_id: product.id, price_php: parseFloat(item.price), stock_qty, unit, supplier_group: normalizeSupplierLabel(item.supplier_group), supplier_subgroup: normalizeSupplierLabel(item.supplier_subgroup), active: true, updated_at: new Date().toISOString() })
     else {
       const meta = inferStructuredProductMeta(canonicalName, unit, item)
       toCreate.push({
@@ -1599,7 +1629,9 @@ IMPORTANT: Every input line MUST become one item in the output JSON array. Do no
         ...meta,
         _price: parseFloat(item.price),
         _unit: unit,
-        _stock: stock_qty
+        _stock: stock_qty,
+        _supplier_group: normalizeSupplierLabel(item.supplier_group),
+        _supplier_subgroup: normalizeSupplierLabel(item.supplier_subgroup)
       })
     }
   }
@@ -1641,7 +1673,7 @@ IMPORTANT: Every input line MUST become one item in the output JSON array. Do no
       if (!uniqMap.has(k)) uniqMap.set(k, item)
     }
     const uniqueToCreate = Array.from(uniqMap.values())
-    const insertPayload = uniqueToCreate.map(({ _price, _unit, _stock, ...p }) => {
+    const insertPayload = uniqueToCreate.map(({ _price, _unit, _stock, _supplier_group, _supplier_subgroup, ...p }) => {
       if (!_mkOn) delete p.match_key
       if (schemaSupportsMeta) return p
       const { producer, brand, cut_type, grade_spec, origin_series, form_factor, pack_weight, ...legacy } = p
@@ -1668,7 +1700,7 @@ IMPORTANT: Every input line MUST become one item in the output JSON array. Do no
       toCreate.forEach(item => {
         const k = productKey(item.canonical_name, item.default_unit, _mkOn)
         const pid = idLookup.get(k)
-        if (pid) priceRows.push({ supplier_id: supplierId, product_id: pid, price_php: item._price, stock_qty: item._stock, unit: item._unit, active: true, updated_at: new Date().toISOString() })
+        if (pid) priceRows.push({ supplier_id: supplierId, product_id: pid, price_php: item._price, stock_qty: item._stock, unit: item._unit, supplier_group: item._supplier_group, supplier_subgroup: item._supplier_subgroup, active: true, updated_at: new Date().toISOString() })
       })
     }
   }
@@ -1773,7 +1805,7 @@ IMPORTANT: Every input line MUST become one item in the output JSON array. Do no
       for (const batch of chunkArray(dedupedPriceRows, SUPABASE_WRITE_CHUNK)) {
         const { error: uErr } = await supabaseAdmin.from('supplier_prices').insert(batch)
         if (uErr) {
-          upsertError = 'Could not save supplier prices: ' + uErr.message
+          upsertError = 'Could not save supplier prices: ' + supplierPriceWriteError(uErr)
           break
         }
       }
@@ -1868,34 +1900,44 @@ function httpsPost(hostname, path, headers, bodyObj) {
 
 // ── 2) access-request-doc (multi-file PDF/img upload to storage) ──────────
 async function handleAccessRequestDoc(req, res) {
-  const form = formidable({ maxFileSize: 10 * 1024 * 1024, maxFiles: 5 })
+  const token = req.headers.authorization?.replace(/^Bearer\s+/i, '')
+  if (!token) return res.status(401).json({ error: 'Upload authorization required' })
+  if (!(await enforce(req, res, { bucket: 'access-request-doc', identifier: clientIp(req), max: 20, windowSec: 3600 }))) return
+
+  const form = formidable({ maxFileSize: 10 * 1024 * 1024, maxFiles: 1 })
   let fields, files
   try { [fields, files] = await form.parse(req) } catch (e) { return res.status(400).json({ error: 'File parse error: ' + e.message }) }
-  const accessRequestId = Array.isArray(fields.access_request_id) ? fields.access_request_id[0] : fields.access_request_id
-  const docType = Array.isArray(fields.document_type) ? fields.document_type[0] : fields.document_type
-  if (!accessRequestId) return res.status(400).json({ error: 'access_request_id is required' })
-  const { data: ar, error: arErr } = await supabaseAdmin.from('access_requests').select('id, status').eq('id', accessRequestId).single()
-  if (arErr || !ar) return res.status(404).json({ error: 'Access request not found' })
-  if (ar.status !== 'pending') return res.status(400).json({ error: 'Access request is no longer pending' })
-
+  const requestId = Array.isArray(fields.access_request_id) ? fields.access_request_id[0] : fields.access_request_id
+  if (!verifyUploadToken(token, requestId)) return res.status(403).json({ error: 'Invalid or expired upload authorization' })
   const fileArr = Array.isArray(files.file) ? files.file : [files.file].filter(Boolean)
-  const results = []
-  for (const file of fileArr) {
-    const buffer = fs.readFileSync(file.filepath)
-    const timestamp = Date.now()
-    const ext = file.originalFilename?.split('.').pop() || 'pdf'
-    const storagePath = `${accessRequestId}/${timestamp}-${(file.originalFilename || 'document').replace(/[^a-zA-Z0-9._-]/g, '_')}`
-    const { error: uErr } = await supabaseAdmin.storage.from('access-request-docs')
-      .upload(storagePath, buffer, { contentType: file.mimetype || 'application/octet-stream', upsert: false })
-    if (uErr) { console.error('Storage upload error:', uErr.message); continue }
-    await supabaseAdmin.from('access_request_documents').insert({
-      access_request_id: accessRequestId, document_type: docType || 'other',
-      file_name: file.originalFilename || 'document.' + ext, file_path: storagePath, file_size_bytes: file.size
-    })
-    fs.unlinkSync(file.filepath)
-    results.push({ name: file.originalFilename, path: storagePath })
+  if (fileArr.length !== 1) return res.status(400).json({ error: 'Exactly one document is required' })
+  const file = fileArr[0]
+  const allowed = new Set(['application/pdf', 'image/jpeg', 'image/png'])
+  if (!allowed.has(file.mimetype) || file.size > 10 * 1024 * 1024) {
+    return res.status(400).json({ error: 'Only PDF, JPG or PNG files up to 10 MB are accepted' })
   }
-  return res.status(201).json({ uploaded: results.length, files: results })
+  const { data: ar, error: arErr } = await supabaseAdmin.from('access_requests').select('id, status').eq('id', requestId).single()
+  if (arErr || !ar || ar.status !== 'pending') return res.status(403).json({ error: 'Request is not pending' })
+  const { count, error: countErr } = await supabaseAdmin.from('access_request_documents').select('id', { count: 'exact', head: true }).eq('access_request_id', requestId)
+  if (countErr) return res.status(500).json({ error: 'Could not check document limit' })
+  if (count >= 5) return res.status(400).json({ error: 'Document limit reached' })
+
+  const originalName = file.originalFilename || 'document'
+  const path = `${requestId}/${crypto.randomUUID()}-${originalName.replace(/[^a-zA-Z0-9._-]/g, '_')}`
+  const { error: uploadErr } = await supabaseAdmin.storage.from('access-request-docs')
+    .upload(path, fs.readFileSync(file.filepath), { contentType: file.mimetype, upsert: false })
+  if (uploadErr) return res.status(502).json({ error: 'Document storage failed' })
+  const lower = originalName.toLowerCase()
+  const documentType = ['bir','dti','sec','mayor','halal','fda'].find(k => lower.includes(k)) || 'other'
+  const { error: recordErr } = await supabaseAdmin.from('access_request_documents').insert({
+    access_request_id: requestId, document_type: documentType,
+    file_name: originalName, file_path: path, file_size_bytes: file.size
+  })
+  if (recordErr) {
+    await supabaseAdmin.storage.from('access-request-docs').remove([path]).catch(() => {})
+    return res.status(502).json({ error: 'Document registration failed' })
+  }
+  return res.status(201).json({ uploaded: 1 })
 }
 
 // ── 3) supplier-logo (auth-gated image upload) ────────────────────────────
