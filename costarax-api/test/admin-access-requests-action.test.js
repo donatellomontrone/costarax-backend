@@ -1,7 +1,7 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 
-const state = { operations: [], requestStatus: 'pending', failLink: false, role: 'buyer' }
+const state = { operations: [], requestStatus: 'pending', failLink: false, failRevert: false, role: 'buyer' }
 const request = () => ({ id: 'request-1', requested_role: state.role, company_name: 'Test Business', contact_email: 'test@example.com', business_type: 'Restaurant' })
 
 const db = {
@@ -16,6 +16,12 @@ const db = {
       eq() { return this },
       select() {
         if (table === 'access_requests') {
+          if (this.values.status === 'pending') {
+            state.operations.push(['revert', state.failRevert ? 'failed' : 'ok'])
+            if (state.failRevert) return Promise.resolve({ data: null, error: { message: 'revert unavailable' } })
+            state.requestStatus = 'pending'
+            return Promise.resolve({ data: [{ id: 'request-1' }], error: null })
+          }
           state.operations.push(['claim', this.values.status])
           state.requestStatus = this.values.status
           return Promise.resolve({ data: [request()], error: null })
@@ -63,7 +69,7 @@ test('unknown admin action cannot claim or mutate an access request', async () =
 
 for (const role of ['buyer', 'supplier']) {
   test(`${role} membership failure rolls back entity and request claim`, async () => {
-    state.operations = []; state.requestStatus = 'pending'; state.failLink = true; state.role = role
+    state.operations = []; state.requestStatus = 'pending'; state.failLink = true; state.failRevert = false; state.role = role
     const res = response()
     await handler({ method: 'POST', query: { id: 'request-1', action: 'approve' } }, res)
     assert.equal(res.statusCode, 500)
@@ -71,5 +77,16 @@ for (const role of ['buyer', 'supplier']) {
     assert.equal(state.requestStatus, 'pending')
     assert.ok(state.operations.some(([op, table]) => op === 'delete' && table === (role === 'buyer' ? 'businesses' : 'suppliers')))
     assert.ok(!state.operations.some(([op, table]) => op === 'insert' && table === 'admin_actions'))
+  })
+
+  test(`${role} failed claim restoration requests admin reconciliation, not retry`, async () => {
+    state.operations = []; state.requestStatus = 'pending'; state.failLink = true; state.failRevert = true; state.role = role
+    const res = response()
+    await handler({ method: 'POST', query: { id: 'request-1', action: 'approve' } }, res)
+    assert.equal(res.statusCode, 500)
+    assert.match(res.body.error, /Contact an administrator/)
+    assert.doesNotMatch(res.body.error, /Please retry/)
+    assert.equal(state.requestStatus, 'approved')
+    assert.ok(state.operations.some(([op, outcome]) => op === 'revert' && outcome === 'failed'))
   })
 }

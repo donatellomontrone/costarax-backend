@@ -2,6 +2,7 @@ const { supabaseAdmin } = require('../lib/supabase-admin')
 const { sendEmail, accessRequestEmail } = require('../lib/email')
 const { applyCors } = require('../lib/cors')
 const { enforce, clientIp } = require('../lib/rate-limit')
+const { createUploadToken } = require('../lib/access-request-upload-token')
 
 module.exports = async (req, res) => {
   if (applyCors(req, res, { methods: 'POST,OPTIONS' })) return
@@ -64,6 +65,7 @@ module.exports = async (req, res) => {
 
     return res.status(201).json({
       id: inserted?.id || null,
+      upload_token: inserted?.id ? createUploadToken(inserted.id) : null,
       message: 'Access request submitted successfully'
     })
 

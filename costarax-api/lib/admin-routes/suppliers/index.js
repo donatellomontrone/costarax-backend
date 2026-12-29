@@ -150,12 +150,12 @@ module.exports = async (req, res) => {
 
   // POST — create new supplier (optionally with linked auth user + invite)
   if (req.method === 'POST') {
-    const { name, category, categories, tagline, city, region, minimum_order_php, tin, delivery_coverage, contact_email } = req.body
+    const { name, legal_name, category, categories, tagline, city, region, minimum_order_php, tin, delivery_coverage, contact_name, contact_phone, contact_email, send_invite = true } = req.body || {}
     if (!name || !category) return res.status(400).json({ error: 'name and category are required' })
 
     const { data, error } = await supabaseAdmin.from('suppliers').insert({
       name: name.trim(),
-      legal_name: name.trim(),
+      legal_name: legal_name?.trim() || name.trim(),
       category,
       categories: Array.isArray(categories) && categories.length ? categories : [category],
       tagline: tagline?.trim() || null,
@@ -164,6 +164,8 @@ module.exports = async (req, res) => {
       minimum_order_php: minimum_order_php || 1000,
       tin: tin?.trim() || null,
       contact_email: contact_email?.trim() || null,
+      contact_name: contact_name?.trim() || null,
+      contact_phone: contact_phone?.trim() || null,
       delivery_coverage: delivery_coverage?.trim() || null,
       verified: false,
       active: false,
@@ -181,7 +183,7 @@ module.exports = async (req, res) => {
     // the Users tab to recover.
     let inviteSent = false
     let userId = null
-    if (contact_email?.trim()) {
+    if (send_invite !== false && contact_email?.trim()) {
       try {
         const r = await createUserWithBrandedInvite({
           email: contact_email, role: 'supplier', companyName: name

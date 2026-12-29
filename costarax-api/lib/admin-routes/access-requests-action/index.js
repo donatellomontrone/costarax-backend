@@ -126,18 +126,24 @@ module.exports = async (req, res) => {
   // stuck in 'approved' state without a supplier/business and the admin
   // can't retry.
   const revertClaim = async () => {
-    await supabaseAdmin.from('access_requests')
-      .update({ status: 'pending', reviewed_at: null, reviewed_by: null })
-      .eq('id', id).eq('status', targetStatus)
-      .catch(() => {})
+    try {
+      const { data, error } = await supabaseAdmin.from('access_requests')
+        .update({ status: 'pending', reviewed_at: null, reviewed_by: null })
+        .eq('id', id).eq('status', targetStatus).select('id')
+      if (error) throw error
+      if (!data?.length) throw new Error('Request claim was not restored')
+      return true
+    } catch (error) {
+      console.error(`Could not restore access request ${id}:`, error)
+      return false
+    }
   }
 
   const rollbackEntity = async (table, entityId) => {
     try {
       const { error } = await supabaseAdmin.from(table).delete().eq('id', entityId)
       if (error) throw error
-      await revertClaim()
-      return true
+      return await revertClaim()
     } catch (error) {
       // Keep the request claimed if the entity remains: retrying would
       // create a duplicate. This needs an administrator to reconcile it.
@@ -189,7 +195,12 @@ module.exports = async (req, res) => {
         status: 'approved', rating: 5.0, review_count: 0
       }).select('id').single()
 
-      if (supErr) { await revertClaim(); return res.status(500).json({ error: `Supplier creation failed: ${supErr.message}` }) }
+      if (supErr) {
+        const reverted = await revertClaim()
+        return res.status(500).json({ error: reverted
+          ? `Supplier creation failed: ${supErr.message}. Please retry.`
+          : 'Supplier creation failed and the request could not be restored. Contact an administrator for reconciliation.' })
+      }
 
       // Branded invite flow (replaces Supabase's default invite email).
       let userId = null
@@ -255,7 +266,12 @@ module.exports = async (req, res) => {
         status: 'approved', approved_at: new Date().toISOString()
       }).select('id').single()
 
-      if (bizErr) { await revertClaim(); return res.status(500).json({ error: `Business creation failed: ${bizErr.message}` }) }
+      if (bizErr) {
+        const reverted = await revertClaim()
+        return res.status(500).json({ error: reverted
+          ? `Business creation failed: ${bizErr.message}. Please retry.`
+          : 'Business creation failed and the request could not be restored. Contact an administrator for reconciliation.' })
+      }
 
       let userId = null
       let inviteLink = null

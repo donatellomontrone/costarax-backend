@@ -32,3 +32,11 @@ test('pending checkout and paused supplier do not gain paid benefits', () => {
   assert.equal(paused.membership_state, 'paused')
   assert.equal(paused.entitlements_active, false)
 })
+
+test('expired subscription cannot regain benefits through a future trial date', () => {
+  const result = supplierEntitlement(
+    { ...approved, trial_ends_at: '2027-01-01T00:00:00Z' },
+    { status: 'expired', current_period_end: '2026-12-01T00:00:00Z' }, now)
+  assert.equal(result.membership_state, 'expired')
+  assert.equal(result.entitlements_active, false)
+})

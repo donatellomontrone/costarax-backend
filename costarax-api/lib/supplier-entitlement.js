@@ -7,7 +7,7 @@ function supplierEntitlement(supplier, subscription, now = new Date()) {
   let membershipState
 
   if (subscription?.status === 'active' && expiredPeriod) membershipState = 'expired'
-  else if (subscription?.status === 'past_due' || subscription?.status === 'cancelled') membershipState = 'expired'
+  else if (['past_due', 'cancelled', 'expired'].includes(subscription?.status)) membershipState = 'expired'
   else if (subscription?.status === 'active' && periodEnd) membershipState = active ? 'paid' : 'paused'
   else if (expiredTrial) membershipState = 'expired'
   else if (trialEnd) membershipState = active ? 'trial' : 'paused'
