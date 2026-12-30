@@ -470,7 +470,8 @@ async function handlePriceList(req, res) {
 
   const auth = await requireAuth(req, res)
   if (!auth) return
-  if (!['supplier', 'admin'].includes(auth.profile.role)) {
+  const isAdmin = ['admin', 'super_admin'].includes(auth.profile.role)
+  if (!['supplier', 'admin', 'super_admin'].includes(auth.profile.role)) {
     return res.status(403).json({ error: 'Supplier access required' })
   }
 
@@ -558,7 +559,7 @@ async function handlePriceList(req, res) {
   const org = await resolveSupplierMembership(supabaseAdmin, auth.user.id, auth.user.email)
   supplierId = org?.supplier_id || null
   // Admins may upload on behalf of a supplier by passing supplier_id in the body.
-  if (auth.profile.role === 'admin' && body?.supplier_id) {
+  if (isAdmin && body?.supplier_id) {
     supplierId = String(body.supplier_id)
   }
   // A price-list upload MUST resolve to a supplier. Without this, an admin
@@ -566,7 +567,7 @@ async function handlePriceList(req, res) {
   // (the price writes are gated on supplierId) — a silent half-success.
   if (!supplierId) {
     return res.status(403).json({
-      error: auth.profile.role === 'admin'
+      error: isAdmin
         ? 'Admin price-list uploads must target a supplier — include supplier_id in the request.'
         : 'No supplier linked to this account'
     })
@@ -1206,7 +1207,7 @@ IMPORTANT: Every input line MUST become one item in the output JSON array. Do no
           // The main/structured save path enforces this; without the same guard
           // here a Basic supplier could bypass the cap with a large PDF upload.
           // Pro/Corporate are uncapped (supplierPlan gate below).
-          if (auth.profile.role !== 'admin' && supplierId && supplierPlan === 'basic') {
+          if (!isAdmin && supplierId && supplierPlan === 'basic') {
             const matchedIds2 = new Set(priceRows2.map(r => r.product_id).filter(Boolean))
             const toCreateKeys2 = new Set(toCreate2.map(i => `${String(i.canonical_name || '').toLowerCase().trim()}__${String(i.default_unit || 'kg').toLowerCase().trim()}`))
             const existingPr2 = await fetchAllActiveSupplierPriceRows(supplierId)
@@ -1639,7 +1640,7 @@ IMPORTANT: Every input line MUST become one item in the output JSON array. Do no
   // ── Basic plan 100-product cap — checked BEFORE creating any products, so a
   // rejected Basic upload never leaks orphan catalog rows (the old check ran
   // AFTER the products upsert). Pro/Corporate are uncapped.
-  if (auth.profile.role !== 'admin' && supplierId && supplierPlan === 'basic') {
+  if (!isAdmin && supplierId && supplierPlan === 'basic') {
     const matchedIdsCap = new Set(priceRows.map(r => r.product_id).filter(Boolean))
     const toCreateKeysCap = new Set(toCreate.map(i => productKey(i.canonical_name, i.default_unit, _mkOnMatch)))
     const existingPrCap = await fetchAllActiveSupplierPriceRows(supplierId)
@@ -1954,7 +1955,7 @@ async function handleSupplierLogo(req, res) {
     (Array.isArray(fields.supplier_id) ? fields.supplier_id[0] : fields.supplier_id)
   if (!supplierId) return res.status(400).json({ error: 'supplier_id is required' })
 
-  if (auth.profile.role !== 'admin') {
+  if (!['admin', 'super_admin'].includes(auth.profile.role)) {
     const ownSupplier = await resolveSupplierMembership(supabaseAdmin, auth.user.id, auth.user.email)
     const ownsSupplier = ownSupplier?.supplier_id === supplierId
     if (!ownsSupplier) return res.status(403).json({ error: 'You can only upload a logo for your own supplier' })
@@ -1986,7 +1987,7 @@ async function handleSupplierLogo(req, res) {
 async function handleProductImage(req, res) {
   const auth = await requireAuth(req, res)
   if (!auth) return
-  if (!['admin', 'supplier'].includes(auth.profile.role)) {
+  if (!['admin', 'super_admin', 'supplier'].includes(auth.profile.role)) {
     return res.status(403).json({ error: 'Only suppliers and admins can upload product images' })
   }
   const ALLOWED = new Set(['image/png','image/jpeg','image/webp'])
